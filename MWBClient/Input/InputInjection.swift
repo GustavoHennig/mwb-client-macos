@@ -261,6 +261,10 @@ final class InputInjection {
     /// modifiers are held; macOS adds them when a key event is created.
     private static let classFlags: CGEventFlags = [.maskSecondaryFn, .maskNumericPad, .maskHelp]
 
+    /// Caps Lock, the one key whose state is carried by its events (see
+    /// ``capsLockOn(pressing:capsOn:)``).
+    static let capsLockKeycode: UInt16 = 0x39
+
     /// Keys whose numeric-pad flag is part of what they are: the keypad and
     /// the arrow keys.
     private static let keypadKeycodes: Set<UInt16> = [
@@ -289,13 +293,33 @@ final class InputInjection {
         return result
     }
 
+    /// Whether the Caps Lock event being built states the state Caps Lock must
+    /// have once it is delivered: a press flips it, a release keeps it.
+    ///
+    /// Caps Lock reaches macOS as a `flagsChanged` on press and another on
+    /// release, and the session takes the state from the Caps Lock bit in the
+    /// event: left to itself each posted event flips the state, so the release
+    /// undid the press and Caps Lock never stayed on (measured on macOS 26).
+    static func capsLockOn(pressing: Bool, capsOn: Bool) -> Bool {
+        pressing ? !capsOn : capsOn
+    }
+
     /// Creates a key event with ``flagsForInjection(_:keycode:)`` applied.
     private static func keyboardEvent(keycode: UInt16, keyDown: Bool) -> CGEvent? {
         guard let event = CGEvent(keyboardEventSource: nil, virtualKey: keycode, keyDown: keyDown) else {
             return nil
         }
         event.setIntegerValueField(.keyboardEventKeycode, value: Int64(keycode))
-        event.flags = flagsForInjection(event.flags, keycode: keycode)
+        var flags = flagsForInjection(event.flags, keycode: keycode)
+        if keycode == Self.capsLockKeycode {
+            let on = CGEventSource.flagsState(.combinedSessionState).contains(.maskAlphaShift)
+            if Self.capsLockOn(pressing: keyDown, capsOn: on) {
+                flags.insert(.maskAlphaShift)
+            } else {
+                flags.remove(.maskAlphaShift)
+            }
+        }
+        event.flags = flags
         return event
     }
 

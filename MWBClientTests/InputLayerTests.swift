@@ -367,6 +367,58 @@ final class InputLayerTests: XCTestCase {
         XCTAssertFalse(InputCapture.hasModifier(0x39, in: CGEventFlags.maskAlphaShift.rawValue), "Caps Lock is not tracked")
     }
 
+    // MARK: - Caps Lock
+
+    /// Caps Lock reaches macOS as a `flagsChanged` on press and another one
+    /// on release, and the session takes the state from the Caps Lock bit in
+    /// the event. Left alone, the release undid the press (measured on macOS
+    /// 26), so each posted event states the result: a press flips, a release
+    /// keeps.
+    func testPostedCapsLockPressFlipsAndReleaseKeeps() {
+        XCTAssertTrue(InputInjection.capsLockOn(pressing: true, capsOn: false))
+        XCTAssertTrue(InputInjection.capsLockOn(pressing: false, capsOn: true))
+        XCTAssertFalse(InputInjection.capsLockOn(pressing: true, capsOn: true))
+        XCTAssertFalse(InputInjection.capsLockOn(pressing: false, capsOn: false))
+
+        final class Poster: @unchecked Sendable { var flags = CGEventFlags() }
+        let poster = Poster()
+        let injection = InputInjection()
+        injection.eventPoster = { poster.flags = $0.flags }
+        let on = CGEventSource.flagsState(.combinedSessionState).contains(.maskAlphaShift)
+
+        injection.injectKeyboard(KeyboardData(vkCode: 0x14, flags: 0))  // VK_CAPITAL
+        XCTAssertEqual(poster.flags.contains(.maskAlphaShift), !on, "The press states the state it flips to")
+
+        injection.injectKeyboard(KeyboardData(vkCode: 0x14, flags: 0x80))
+        XCTAssertEqual(poster.flags.contains(.maskAlphaShift), on, "The release keeps the state it found")
+    }
+
+    /// The same key the other way around: a press moves the Caps Lock bit, a
+    /// release leaves it, and the tap still sees the state from before the
+    /// event. Forwarded as two presses, Windows would toggle twice.
+    func testCapturedCapsLockPressAndReleaseAreToldApart() throws {
+        XCTAssertFalse(InputCapture.isCapsLockRelease(eventFlags: [], capsOn: true), "The bit moved: a press")
+        XCTAssertFalse(InputCapture.isCapsLockRelease(eventFlags: [.maskAlphaShift], capsOn: false))
+        XCTAssertTrue(InputCapture.isCapsLockRelease(eventFlags: [], capsOn: false), "The bit stayed: a release")
+        XCTAssertTrue(InputCapture.isCapsLockRelease(eventFlags: [.maskAlphaShift], capsOn: true))
+
+        let capture = InputCapture()
+        final class Forwarded: @unchecked Sendable { var flags = [UInt32]() }
+        let forwarded = Forwarded()
+        capture.onKeyboardEvent = { forwarded.flags.append($0.flags) }
+
+        let on = CGEventSource.flagsState(.combinedSessionState).contains(.maskAlphaShift)
+        var eventFlags = CGEventFlags([.maskNonCoalesced])
+        if !on { eventFlags.insert(.maskAlphaShift) }
+        for _ in 0..<2 {
+            let event = try XCTUnwrap(CGEvent(keyboardEventSource: nil, virtualKey: 0x39, keyDown: true))
+            event.flags = eventFlags
+            _ = capture.handleKeyboardEvent(event, type: .flagsChanged)
+        }
+
+        XCTAssertEqual(forwarded.flags, [0, UInt32(LLKHFFlag.up.rawValue)], "VK_CAPITAL down, then up")
+    }
+
     // MARK: - Class flags on posted keys
 
     /// Creating a key event marks the function, navigation and arrow keys with

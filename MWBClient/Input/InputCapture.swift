@@ -500,7 +500,14 @@ final class InputCapture {
   /// this Mac (see ``locallyDownKeys``).
   func handleKeyboardEvent(_ event: CGEvent, type: CGEventType) -> Unmanaged<CGEvent>? {
     let macKeycode = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
-    let isRelease = Self.isRelease(event: event, type: type, keycode: macKeycode)
+    // Caps Lock arrives the same way whether it is pressed or released;
+    // what tells them apart is whether its bit moved: see ``isCapsLockRelease``.
+    let isRelease: Bool
+    if type == .flagsChanged, macKeycode == InputInjection.capsLockKeycode {
+      isRelease = Self.isCapsLockRelease(eventFlags: event.flags, capsOn: Self.capsLockIsOn())
+    } else {
+      isRelease = Self.isRelease(event: event, type: type, keycode: macKeycode)
+    }
 
     // Only physical events get here — the tap's own injections are diverted
     // before — so this is the one reliable view of the Mac's keyboard.
@@ -555,6 +562,25 @@ final class InputCapture {
       return nil
     }
     return Unmanaged.passUnretained(event)
+  }
+
+  /// Whether Caps Lock is on right now.
+  private static func capsLockIsOn() -> Bool {
+    CGEventSource.flagsState(.combinedSessionState).contains(.maskAlphaShift)
+  }
+
+  /// Whether a Caps Lock `flagsChanged` is the release of the key.
+  ///
+  /// Caps Lock produces one when pressed and another one when released, and
+  /// nothing in the release tells it apart: the Caps Lock bit is set in both.
+  /// A press moves that bit, a release leaves it, and the event tap still
+  /// sees the state from before the event (measured on macOS 26), so the two
+  /// are told apart without keeping any state — and a missed event cannot
+  /// turn them upside down. The reference hook reports both with the proper
+  /// up flag (`LLKHF_UP`); forwarded as two presses, Windows would toggle
+  /// Caps Lock twice and end up as before.
+  static func isCapsLockRelease(eventFlags: CGEventFlags, capsOn: Bool) -> Bool {
+    eventFlags.contains(.maskAlphaShift) == capsOn
   }
 
   /// Whether a captured event is the release of its key. For modifier keys,
@@ -648,8 +674,8 @@ final class InputCapture {
   /// those bits falls back to the shared flag.
   static func isModifierRelease(keycode: UInt16, rawFlags: UInt64) -> Bool {
     guard let side = modifierSides[keycode] else {
-      // Caps Lock only toggles and Fn has no flag of its own; neither is
-      // tracked, so neither of their events counts as a release.
+      // Fn has no flag of its own and is not tracked, so it never counts
+      // as a release; Caps Lock is decided by ``isCapsLockRelease``.
       return false
     }
     if rawFlags & side.both != 0 {

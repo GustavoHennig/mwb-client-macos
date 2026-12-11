@@ -94,7 +94,8 @@ enum KeyboardLayoutSetting: String {
     }
 
     /// Returns whether the active macOS input source is a Brazilian layout
-    /// (`com.apple.keylayout.Brazilian*`). Thread-safe (TIS API).
+    /// (`com.apple.keylayout.Brazilian*` or `com.apple.keylayout.ABNT2`).
+    /// Thread-safe (TIS API).
     static func isMacLayoutBrazilian() -> Bool {
         guard let inputSource = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue(),
               let pointer = TISGetInputSourceProperty(inputSource, kTISPropertyInputSourceID)
@@ -103,7 +104,10 @@ enum KeyboardLayoutSetting: String {
         }
         // Properties follow the Get rule: do not release the returned object.
         let sourceID = Unmanaged<CFString>.fromOpaque(pointer).takeUnretainedValue() as String
-        return sourceID.lowercased().contains("brazilian")
+        let lowered = sourceID.lowercased()
+        // ABNT2 is the Brazilian standard, so any layout ID mentioning it is
+        // Brazilian — some input sources are named "ABNT2" without "Brazilian".
+        return lowered.contains("brazilian") || lowered.contains("abnt2")
     }
 }
 

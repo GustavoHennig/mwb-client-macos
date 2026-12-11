@@ -48,13 +48,22 @@ final class AppCoordinator {
     private var clipboardManager: ClipboardManager?
 
     private let inputCapture = InputCapture()
-    private let inputInjection = InputInjection()
+    private let inputInjection: InputInjection
     private let edgeDetector = EdgeDetector()
 
     // MARK: - Crossing State
 
     /// Whether the cursor is currently on the remote machine.
     private var isCrossingActive = false
+
+    /// Whether the remote machine is currently driving this one (its input
+    /// packets are arriving). Its transition to true is where keyboard state
+    /// left behind by an earlier session would show up.
+    private var remoteIsActive = false
+
+    /// Periodic check that releases keys stuck without a transition (see
+    /// ``checkStuckKeys()``).
+    private var keyWatchdogTask: Task<Void, Never>?
 
     /// The machine ID assigned by the Windows machine during handshake.
     private var localMachineID: MachineID = .none
@@ -76,6 +85,9 @@ final class AppCoordinator {
 
     init(settings: SettingsStore) {
         self.settings = settings
+        // The release logic asks the capture tap what the user is physically
+        // holding: keyState cannot tell that from an injected key.
+        inputInjection = InputInjection { [inputCapture] in inputCapture.isPhysicallyHeld($0) }
         MachinePool.shared.syncWithSettings(
             matrixString: settings.machineMatrixString,
             oneRow: settings.matrixOneRow,
@@ -165,6 +177,19 @@ final class AppCoordinator {
         connectTask = Task { [weak self] in
             guard let self else { return }
 
+            // Every session dispatches the packets it sees first (the dedup
+            // window is shared), so both must report everything.
+            let onNextMachine: NextMachineCallback = { [weak self] machineID, x, y in
+                Task { @MainActor [weak self] in
+                    self?.handleNextMachine(machineID: machineID, x: x, y: y)
+                }
+            }
+            let onControlSignal: ControlSignalCallback = { [weak self] signal in
+                Task { @MainActor [weak self] in
+                    self?.handleControlSignal(signal)
+                }
+            }
+
             // Wire NetworkManager callbacks
             await nm.setCallbacks(
                 onMouse: { [weak self] mouseData in
@@ -182,16 +207,13 @@ final class AppCoordinator {
                         await cm?.handleIncomingPacket(packet)
                     }
                 },
-                onNextMachine: { [weak self] machineID, x, y in
-                    Task { @MainActor [weak self] in
-                        self?.handleNextMachine(machineID: machineID, x: x, y: y)
-                    }
-                },
+                onNextMachine: onNextMachine,
                 onMatrixUpdate: { [weak self] matrix, oneRow, circle in
                     Task { @MainActor [weak self] in
                         self?.handleMatrixUpdate(matrix: matrix, oneRow: oneRow, circle: circle)
                     }
-                }
+                },
+                onControlSignal: onControlSignal
             )
 
             // Wire ServerListener callbacks
@@ -210,7 +232,9 @@ final class AppCoordinator {
                     Task {
                         await cm?.handleIncomingPacket(packet)
                     }
-                }
+                },
+                onNextMachine: onNextMachine,
+                onControlSignal: onControlSignal
             )
 
             // Connect to Windows machine
@@ -222,6 +246,14 @@ final class AppCoordinator {
 
         // Start observing state changes via AsyncStream
         startObservingState(nm: nm)
+
+        startKeyWatchdog()
+
+        // Start from a clean keyboard. Nothing has been injected yet, so this
+        // only clears modifiers left down by an earlier run — their state
+        // lives in the window server and outlives the process — which is also
+        // why a modifier that is merely being held cannot be spared here.
+        inputInjection.releaseInjectedKeys(includingPhysicallyHeld: true)
 
         connectionState = .connecting
         isSharingEnabled = captureStarted
@@ -257,6 +289,8 @@ final class AppCoordinator {
         statePollTask = nil
         connectTask?.cancel()
         connectTask = nil
+        keyWatchdogTask?.cancel()
+        keyWatchdogTask = nil
 
         networkManager = nil
         serverListener = nil
@@ -267,6 +301,8 @@ final class AppCoordinator {
         inputCapture.crossingActive = false
         edgeDetector.reset()
         inputInjection.reset()
+        inputInjection.releaseInjectedKeys()
+        remoteIsActive = false
 
         isCrossingActive = false
         isSharingEnabled = false
@@ -517,8 +553,19 @@ final class AppCoordinator {
                         self.errorMessage = nil
                     }
 
+                    // A (re-)established connection starts a new packet sequence:
+                    // the sender may have come back with an older ID counter
+                    // (PowerToys restarts from its last saved PackageID).
+                    if state == .connected {
+                        PackageDeduplicator.shared.resetInputSequences()
+                    }
+
                     // ReopenSockets pattern: stop all subsystems on disconnect/reconnecting
                     if state == .reconnecting || state == .disconnected {
+                        // Release every key the remote put down: their key-ups
+                        // will not arrive while the connection is down.
+                        self.inputInjection.releaseInjectedKeys()
+                        self.remoteIsActive = false
                         self.stopSubsystems()
                     }
 
@@ -639,6 +686,10 @@ final class AppCoordinator {
         isCrossingActive = true
         inputCapture.crossingActive = true
         inputInjection.reset()
+        // The remote stops sending keyboard packets once the cursor leaves, so
+        // any in-flight key-up would be lost. Release what it put down.
+        inputInjection.releaseInjectedKeys()
+        remoteIsActive = false
 
         let landing = remoteLandingPosition(for: info.edge, virtualX: info.virtualPosition.x, virtualY: info.virtualPosition.y)
         inputCapture.setVirtualPosition(x: landing.x, y: landing.y, crossingEdge: info.edge)
@@ -704,6 +755,9 @@ final class AppCoordinator {
         isCrossingActive = true
         inputCapture.crossingActive = true
         inputInjection.reset()
+        // Start from a clean keyboard when taking control back.
+        inputInjection.releaseInjectedKeys()
+        remoteIsActive = false
 
         // Warp cursor to the requested position (virtual coords -> screen coords)
         let screenPoint = virtualToScreen(x: x, y: y)
@@ -716,7 +770,10 @@ final class AppCoordinator {
     // MARK: - Remote Input Handling
 
     private func handleRemoteMouse(_ data: MouseData) {
-        guard connectionState == .connected else { return }
+        // A button-up must never be dropped: a button-down injected before a
+        // transient state change would otherwise stay down forever.
+        guard connectionState == .connected || data.wmMessage?.isButtonUp == true else { return }
+        noteRemoteActivity()
 
         // Track remote mouse up for potential drop
         if data.dwFlags == WMMouseMessage.lButtonUp.rawValue {
@@ -732,8 +789,108 @@ final class AppCoordinator {
     }
 
     private func handleRemoteKeyboard(_ data: KeyboardData) {
-        guard connectionState == .connected else { return }
+        // A key-up must never be dropped either: the key-down may have been
+        // injected just before a transient state change.
+        guard connectionState == .connected || data.isKeyUp else { return }
+        noteRemoteActivity()
         inputInjection.injectKeyboard(data)
+    }
+
+    /// Marks that the remote machine is driving this one.
+    ///
+    /// The first packet after a pause starts a new control session, and any
+    /// keyboard state left behind by the previous one would turn its keys into
+    /// shortcuts, so everything is released first. PowerToys gets the same
+    /// guarantee from `ReleaseAllKeys()` on HideMouse and machine switches;
+    /// this also covers hand-offs the remote performs without telling us.
+    private func noteRemoteActivity() {
+        guard !remoteIsActive else { return }
+        remoteIsActive = true
+        inputInjection.releaseInjectedKeys()
+    }
+
+    // MARK: - Control Hand-off
+
+    /// Handles the packets PowerToys sends when it switches machines
+    /// (docs/protocol/05, Handover Protocol). Each is a moment where key-ups
+    /// in flight are lost, so each starts from a clean keyboard, exactly like
+    /// the reference client — `Receiver.cs` answers HideMouse with
+    /// `ReleaseAllKeys()`.
+    private func handleControlSignal(_ signal: RemoteControlSignal) {
+        switch signal {
+        case .remoteLeft:
+            // HideMouse: the remote switched away from us. It can leave without
+            // our own edge detection firing, so this is the only notice that
+            // keys held at that moment will never get their key-up. PowerToys
+            // only sends it while another machine is its target, so a crossing
+            // still marked active no longer matches reality.
+            mwbInfo(MWBLog.coordinator, "Remote stopped controlling this machine (HideMouse)")
+            remoteIsActive = false
+            if isCrossingActive {
+                endCrossing()
+            } else {
+                inputInjection.releaseInjectedKeys()
+            }
+        case .remoteTookOver:
+            // MachineSwitched: sent right before the first input packet of a
+            // new session. A crossing in progress is left alone: when this Mac
+            // is the one controlling the remote, PowerToys answers our own
+            // NextMachine with MachineSwitched too, and that crossing is real.
+            mwbInfo(MWBLog.coordinator, "Remote switched onto this machine (MachineSwitched)")
+            remoteIsActive = false
+            inputInjection.releaseInjectedKeys()
+        }
+    }
+
+    // MARK: - Stuck-key Watchdog
+
+    /// Starts the periodic stuck-key check.
+    private func startKeyWatchdog() {
+        keyWatchdogTask?.cancel()
+        keyWatchdogTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                do {
+                    try await Task.sleep(for: .milliseconds(250))
+                } catch {
+                    break
+                }
+                guard let self else { return }
+                self.checkStuckKeys()
+            }
+        }
+    }
+
+    /// Releases keys that got stuck with no transition to catch it.
+    ///
+    /// Two cases, checked four times a second:
+    ///
+    /// - A tracked key with no fresh key-down for a while: the remote hook
+    ///   stopped running while the key was down — the Windows machine locked
+    ///   (Win+L), showed a UAC prompt or went to sleep — and its key-up is
+    ///   never going to arrive. Windows repeats a held key and PowerToys
+    ///   forwards every repeat, so silence means it is not held anymore.
+    /// - A modifier that macOS reports as down although neither the remote
+    ///   nor the user is holding it: its key-up was lost on the way, or never
+    ///   sent, and every key typed now comes out as a shortcut.
+    ///   `CGEventSource.keyState` does report injected modifiers (measured on
+    ///   macOS 26), which is what makes this checkable at all.
+    private func checkStuckKeys() {
+        inputInjection.releaseAbandonedKeys()
+
+        // Per-key bits, not keyState: asked about Left Shift, keyState reports
+        // Right Shift too, and that released the Shift the user was holding.
+        let flags = CGEventSource.flagsState(.combinedSessionState).rawValue
+        for keycode in InputInjection.modifierKeycodes where InputCapture.hasModifier(keycode, in: flags) {
+            guard !inputInjection.isHolding(keycode), !inputCapture.isPhysicallyHeld(keycode) else { continue }
+            inputInjection.releaseStuckModifier(keycode)
+        }
+
+        let staleDrops = PackageDeduplicator.shared.takeStaleDropCount()
+        if staleDrops > 0 {
+            mwbWarning(
+                MWBLog.coordinator,
+                "Dropped \(staleDrops) stale replayed input packet(s): the sessions to the remote are out of sync")
+        }
     }
 
     // MARK: - Sleep / Wake
@@ -781,6 +938,9 @@ final class AppCoordinator {
         isCrossingActive = false
         inputCapture.crossingActive = false
         edgeDetector.crossingDidEnd()
+        // Release what the remote put down so the machine we're handing
+        // control to (or back) starts from a clean keyboard.
+        inputInjection.releaseInjectedKeys()
     }
 
     // MARK: - NextMachine

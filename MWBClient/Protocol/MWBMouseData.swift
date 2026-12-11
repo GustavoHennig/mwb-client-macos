@@ -10,6 +10,14 @@ enum WMMouseMessage: UInt32 {
     case mButtonUp = 0x0208
     case mouseWheel = 0x020A
     case mouseHWheel = 0x020E
+
+    /// Whether this is a button-release message.
+    ///
+    /// Button-ups must never be dropped: a button-down that was already
+    /// injected would stay down forever.
+    var isButtonUp: Bool {
+        self == .lButtonUp || self == .rButtonUp || self == .mButtonUp
+    }
 }
 
 struct MouseData {

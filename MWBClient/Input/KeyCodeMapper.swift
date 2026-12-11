@@ -6,8 +6,9 @@ import Foundation
 enum KeyboardLayoutProfile {
     /// US ANSI and other layouts where the "/ ?" key is VK_OEM_2 (0xBF).
     case us
-    /// Brazilian ABNT2: the "/ ?" key is VK_ABNT_C1 (0xC1), "< >" is
-    /// VK_OEM_102 (0xE2) and the numpad decimal is VK_ABNT_C2 (0xC2).
+    /// Brazilian ABNT2: the "/ ?" key is VK_ABNT_C1 (0xC1), "\ |" is
+    /// VK_OEM_102 (0xE2) — kbdbr puts the backslash on the 102nd key —
+    /// and the numpad decimal is VK_ABNT_C2 (0xC2).
     /// PowerToys forwards these VK codes untouched, so both translation
     /// directions must know the profile to stay interoperable.
     case abnt2
@@ -76,10 +77,10 @@ enum KeyCodeMapper {
         0x10: 0x38, // VK_SHIFT -> Shift (left)
         0xA0: 0x38, // VK_LSHIFT -> Shift
         0xA1: 0x3C, // VK_RSHIFT -> Right Shift
-        0x11: 0x3A, // VK_CONTROL -> Control (left)
-        0xA2: 0x3A, // VK_LCONTROL -> Control
+        0x11: 0x3B, // VK_CONTROL -> Control (left)
+        0xA2: 0x3B, // VK_LCONTROL -> Control
         0xA3: 0x3E, // VK_RCONTROL -> Right Control
-        0x12: 0x3A, // VK_MENU -> Option (mapped to Control since MWB uses Ctrl for Ctrl)
+        0x12: 0x3A, // VK_MENU -> Option (Alt)
         0xA4: 0x3A, // VK_LMENU -> Option
         0xA5: 0x3D, // VK_RMENU -> Right Option
 
@@ -108,11 +109,11 @@ enum KeyCodeMapper {
         0x5C: 0x36, // VK_RWIN -> Right Command
 
         // Punctuation (US layout)
-        0xBD: 0x0A, // VK_OEM_MINUS -> -
+        0xBD: 0x1B, // VK_OEM_MINUS -> - (kVK_ANSI_Minus; 0x0A is the ISO section key)
         0xBB: 0x18, // VK_OEM_PLUS -> =
         0xDB: 0x21, // VK_OEM_4 -> [
         0xDD: 0x1E, // VK_OEM_6 -> ]
-        0xDC: 0x2A, // VK_OEM_5 -> \
+        0xDC: 0x2A, // VK_OEM_5: "\ |" (US) or "] }" (ABNT2 kbdbr) — 0x2A types both
         0xBA: 0x29, // VK_OEM_1 -> ;
         0xDE: 0x27, // VK_OEM_7 -> '
         0xC0: 0x32, // VK_OEM_3 -> `
@@ -139,8 +140,9 @@ enum KeyCodeMapper {
 
         // Brazilian ABNT2. VK_ABNT_C2 is only emitted by ABNT2 keyboards, so
         // mapping it unconditionally cannot affect other layouts. VK_ABNT_C1
-        // ("/ ?") is resolved dynamically in vkToMacOS because its macOS
-        // keycode depends on the active layout (see abnt2SlashAndLessKeys).
+        // ("/ ?") and VK_OEM_102 ("\ |") are resolved dynamically in
+        // vkToMacOS because their macOS keycodes depend on the active layout
+        // (see abnt2LayoutKeys).
         0xC2: 0x41, // VK_ABNT_C2 -> Keypad decimal ","
     ]
 
@@ -151,10 +153,6 @@ enum KeyCodeMapper {
                 map[mac] = vk
             }
         }
-        // Reverse-only entries for macOS keys that have no single VK in the
-        // forward map. They are never injected today, but must be captured.
-        map[0x3B] = 0xA2 // Left Control -> VK_LCONTROL
-        map[0x64] = 0xE2 // ISO section ("< >" on ABNT2) -> VK_OEM_102
         return map
     }()
 
@@ -164,6 +162,7 @@ enum KeyCodeMapper {
     private static let reverseTieBreak: [UInt16: UInt16] = [
         0x38: 0x10, // Left Shift -> VK_SHIFT (not VK_LSHIFT)
         0x3A: 0xA4, // Left Option -> VK_LMENU (Alt)
+        0x3B: 0xA2, // Left Control -> VK_LCONTROL (not VK_CONTROL)
         0x2C: 0xBF, // "/ ?" -> VK_OEM_2 (ABNT2 profile overrides to VK_ABNT_C1)
         0x41: 0x6E, // Keypad decimal -> VK_DECIMAL (ABNT2 profile overrides to VK_ABNT_C2)
     ]
@@ -175,38 +174,39 @@ enum KeyCodeMapper {
         var id: String
         /// Keycode that produces "/" unshifted and "?" with Shift.
         var slash: UInt16
-        /// Keycode that produces "<" unshifted (ISO section key fallback).
-        var less: UInt16
+        /// Keycode that produces "\" unshifted and "|" with Shift.
+        var backslash: UInt16
     }
 
     private static let cacheLock = NSLock()
     private nonisolated(unsafe) static var cachedLayoutKeys: LayoutKeys?
 
-    /// Keycodes for the ABNT2 "/ ?" and "< >" keys in the ACTIVE macOS layout.
+    /// Keycodes for the ABNT2 "/ ?" and "\ |" keys in the ACTIVE macOS layout.
     ///
     /// The keycode cannot be hardcoded: Apple's Brazilian layouts disagree —
-    /// "Brasileiro" and "Brasileiro – Pro" place "/ ?" at 0x2C, while
-    /// "Brasileiro – ABNT2" places "; :" there and "/ ?" at 0x5E. Hardcoding
-    /// 0x2C types "; :" on the ABNT2 layout. The active layout is re-checked
+    /// "Brasileiro – ABNT2" places "/ ?" at 0x5E and "\" at 0x0A (the ISO
+    /// section key), while US ANSI, plain "Brasileiro" and "Brasileiro – Pro"
+    /// place "/ ?" at 0x2C and "\" at 0x2A (kVK_ANSI_Backslash). Hardcoding
+    /// either value breaks the other layouts. The active layout is re-checked
     /// on every call because macOS input sources can differ per app; the
     /// expensive UCKeyTranslate scan only reruns when the layout changes.
-    static func abnt2SlashAndLessKeys() -> (slash: UInt16, less: UInt16) {
+    static func abnt2LayoutKeys() -> (slash: UInt16, backslash: UInt16) {
         cacheLock.lock()
         defer { cacheLock.unlock() }
 
         let id = activeLayoutID()
         if let cached = cachedLayoutKeys, cached.id == id {
-            return (cached.slash, cached.less)
+            return (cached.slash, cached.backslash)
         }
 
-        let (slash, less) = scanLayoutForKeys()
+        let (slash, backslash) = scanLayoutForKeys()
         mwbInfo(
             MWBLog.input,
             String(
-                format: "Resolved ABNT2 keys from layout %@: '/ ?' = 0x%02X, '< >' = 0x%02X",
-                id, slash, less))
-        cachedLayoutKeys = LayoutKeys(id: id, slash: slash, less: less)
-        return (slash, less)
+                format: "Resolved ABNT2 keys from layout %@: '/ ?' = 0x%02X, '\\ |' = 0x%02X",
+                id, slash, backslash))
+        cachedLayoutKeys = LayoutKeys(id: id, slash: slash, backslash: backslash)
+        return (slash, backslash)
     }
 
     private static func activeLayoutID() -> String {
@@ -219,12 +219,12 @@ enum KeyCodeMapper {
 
     /// Scans the active layout via UCKeyTranslate. Shift state uses the
     /// EventRecord encoding expected by UCKeyTranslate (bit 1 = Shift, i.e. 2).
-    private static func scanLayoutForKeys() -> (slash: UInt16, less: UInt16) {
+    private static func scanLayoutForKeys() -> (slash: UInt16, backslash: UInt16) {
         var slash = UInt16(0x2C) // US ANSI fallback
-        var less = UInt16(0x64) // ISO section key fallback
+        var backslash = UInt16(0x2A) // US ANSI fallback
         guard let source = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue(),
               let pointer = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData)
-        else { return (slash, less) }
+        else { return (slash, backslash) }
 
         // Properties follow the Get rule: do not release the returned object.
         let layoutData = Unmanaged<CFData>.fromOpaque(pointer).takeUnretainedValue() as Data
@@ -240,13 +240,17 @@ enum KeyCodeMapper {
                 }
             }
             for keycode: UInt16 in 0..<128 {
-                if translatedCharacter(keycode: keycode, modifier: 0, layout: layout) == "<" {
-                    less = keycode
+                let unshifted = translatedCharacter(keycode: keycode, modifier: 0, layout: layout)
+                // Require the shifted glyph to be "|": distinguishes the
+                // dedicated "\" key from dead accents that merely emit "\"
+                // (e.g. the "˝" dead key on some layouts).
+                if unshifted == "\\", translatedCharacter(keycode: keycode, modifier: 2, layout: layout) == "|" {
+                    backslash = keycode
                     break
                 }
             }
         }
-        return (slash, less)
+        return (slash, backslash)
     }
 
     private static func translatedCharacter(
@@ -275,9 +279,12 @@ enum KeyCodeMapper {
 
     /// Maps a Windows VK code to a macOS keycode for injection.
     ///
-    /// `VK_OEM_102` (the 102nd key) is only translated under the ABNT2 profile,
-    /// where it is the "< >" key; other ISO layouts keep it unmapped, matching
-    /// the previous behavior for non-ABNT scenarios.
+    /// `VK_OEM_102` is only translated under the ABNT2 profile, because kbdbr
+    /// (Brazilian ABNT2) emits it for the "\ |" key; generic ISO layouts emit
+    /// it for "< >", which stays unmapped as before. The target keycode is
+    /// resolved from the active layout: "Brasileiro – ABNT2" places "\" at
+    /// 0x0A (ISO section), while US ANSI, plain "Brasileiro" and
+    /// "Brasileiro – Pro" place it at 0x2A.
     static func vkToMacOS(vkCode: UInt16, profile: KeyboardLayoutProfile = .us) -> UInt16? {
         if let mac = vkToMac[vkCode] {
             return mac
@@ -286,9 +293,11 @@ enum KeyCodeMapper {
         case 0xC1:
             // VK_ABNT_C1 is only emitted by ABNT2 keyboards; resolve its
             // keycode from the active layout in every scenario.
-            return abnt2SlashAndLessKeys().slash
+            return abnt2LayoutKeys().slash
         case 0xE2 where profile == .abnt2:
-            return abnt2SlashAndLessKeys().less
+            // kbdbr sends the ABNT2 backslash as VK_OEM_102; inject the
+            // keycode that types "\" in the active layout.
+            return abnt2LayoutKeys().backslash
         default:
             return nil
         }
@@ -297,9 +306,9 @@ enum KeyCodeMapper {
     /// Maps a macOS keycode to a Windows VK code for capture.
     static func macOSToVK(macOSKeycode: UInt16, profile: KeyboardLayoutProfile = .us) -> UInt16? {
         if profile == .abnt2 {
-            let keys = abnt2SlashAndLessKeys()
-            if macOSKeycode == keys.slash { return 0xC1 } // "/ ?" (VK_OEM_2 does not exist on ABNT2)
-            if macOSKeycode == keys.less { return 0xE2 } // "< >"
+            let keys = abnt2LayoutKeys()
+            if macOSKeycode == keys.slash { return 0xC1 } // "/ ?" (VK_OEM_2 is "; :" on ABNT2)
+            if macOSKeycode == keys.backslash { return 0xE2 } // "\ |" (kbdbr expects VK_OEM_102)
             if macOSKeycode == 0x41 { return 0xC2 } // Keypad decimal ","
         }
         if let vk = reverseTieBreak[macOSKeycode] {

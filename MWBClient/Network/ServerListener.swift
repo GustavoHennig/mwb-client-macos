@@ -38,16 +38,27 @@ actor ServerListener {
     var onMouse: MouseCallback?
     var onKeyboard: KeyboardCallback?
     var onClipboard: ClipboardCallback?
+    var onNextMachine: NextMachineCallback?
+    var onControlSignal: ControlSignalCallback?
 
-    /// Sets all three callbacks in a single actor-isolated call.
+    /// Sets all callbacks in a single actor-isolated call.
+    ///
+    /// A packet is dispatched by whichever session receives its first copy
+    /// (the dedup window is shared), so this session must expose every
+    /// callback the outbound session does — a `NextMachine` that lands here
+    /// would otherwise be dropped as a duplicate there.
     func setCallbacks(
         onMouse: MouseCallback?,
         onKeyboard: KeyboardCallback?,
-        onClipboard: ClipboardCallback?
+        onClipboard: ClipboardCallback?,
+        onNextMachine: NextMachineCallback? = nil,
+        onControlSignal: ControlSignalCallback? = nil
     ) {
         self.onMouse = onMouse
         self.onKeyboard = onKeyboard
         self.onClipboard = onClipboard
+        self.onNextMachine = onNextMachine
+        self.onControlSignal = onControlSignal
     }
 
     // MARK: Init
@@ -601,16 +612,15 @@ actor ServerListener {
     private func dispatchPacket(_ packet: MWBPacket) {
         guard let type = packet.packageType else { return }
 
-        // Skip dedup for certain packet types (per PowerToys Receiver.cs)
-        let exemptFromDedup: Set<PackageType> = [.handshake, .handshakeAck, .clipboardText, .clipboardImage]
-        if !exemptFromDedup.contains(type) {
-            // Shared across all sessions: the peer broadcasts input on every
-            // socket it has to us, so the same packet can arrive here and via
-            // the outbound NetworkManager session simultaneously.
-            if PackageDeduplicator.shared.isDuplicate(packet.id) {
-                mwbDebug(MWBLog.network, "ServerListener dedup: dropping duplicate packet id=\(packet.id)")
-                return
-            }
+        // Dedup per PowerToys Receiver.cs. Shared across all sessions: the peer
+        // sends input on every socket it has to us, so the same packet arrives
+        // here and via the outbound NetworkManager session at the same time.
+        if !PackageDeduplicator.exemptFromDedup.contains(type),
+           !PackageDeduplicator.shared.accept(
+                packet.id, src: packet.src, isInput: PackageDeduplicator.carriesInput(type))
+        {
+            mwbDebug(MWBLog.network, "ServerListener dedup: dropping duplicate packet id=\(packet.id)")
+            return
         }
 
         switch type {
@@ -621,6 +631,18 @@ actor ServerListener {
         case .keyboard:
             let keyData = KeyboardData(from: packet)
             onKeyboard?(keyData)
+
+        case .nextMachine:
+            let mouseData = MouseData(from: packet)
+            let targetMachineID = MachineID(rawValue: UInt32(bitPattern: mouseData.wheelDelta))
+            onNextMachine?(targetMachineID, mouseData.x, mouseData.y)
+
+        // Control hand-off: the coordinator releases remote-held keys here.
+        case .hideMouse:
+            onControlSignal?(.remoteLeft)
+
+        case .machineSwitched:
+            onControlSignal?(.remoteTookOver)
 
         case .matrix:
             let nameBytes = packet.data[16..<48]

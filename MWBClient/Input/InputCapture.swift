@@ -91,6 +91,35 @@ final class InputCapture {
   /// Timer for periodic accessibility permission checks.
   private var permissionCheckTimer: DispatchSourceTimer?
 
+  // MARK: - Local key state
+
+  /// Keys whose press was delivered to this Mac and whose release has not
+  /// come yet.
+  ///
+  /// The window server only changes a key's state from events that reach it.
+  /// While crossing, presses are swallowed — the remote machine gets them
+  /// instead — so the release of anything in here is always let through:
+  /// swallowing it would leave the key stuck down on this Mac for good, and
+  /// every later keystroke would come out as a shortcut.
+  private var locallyDownKeys = Set<UInt16>()
+
+  /// Modifier keys physically held on this Mac, as seen by the tap.
+  ///
+  /// `CGEventSource.keyState` reports injected modifiers just the same
+  /// (measured on macOS 26: a ⌘ key-down posted by any process shows up as a
+  /// down key), so it cannot by itself tell a key the user is holding from one
+  /// left down by an injection. The tap sees every physical event, and only
+  /// those, so it can.
+  private var physicallyDownModifiers = Set<UInt16>()
+
+  /// Whether a modifier key is physically held on this Mac right now.
+  ///
+  /// False for a modifier the tap has not seen since it started: whatever its
+  /// state, the keyboard was cleared on connect.
+  func isPhysicallyHeld(_ keycode: UInt16) -> Bool {
+    physicallyDownModifiers.contains(keycode)
+  }
+
   // MARK: - Accessibility permission
 
   /// Returns whether the app has been granted Accessibility permission.
@@ -230,6 +259,9 @@ final class InputCapture {
     runLoopSource = nil
     inputCaptureBridge = nil
     isRunning = false
+
+    locallyDownKeys.removeAll()
+    physicallyDownModifiers.removeAll()
 
     permissionCheckTimer?.cancel()
     permissionCheckTimer = nil
@@ -443,16 +475,58 @@ final class InputCapture {
     return Unmanaged.passUnretained(event)
   }
 
+  /// Whether a captured key event goes on to this Mac.
+  ///
+  /// While crossing, presses are swallowed — the remote machine gets them
+  /// instead — but the release of a key that was delivered before always goes
+  /// through: the window server only changes a key's state from events that
+  /// reach it, so swallowing the release would leave the key stuck down on
+  /// this Mac, turning every later keystroke into a shortcut. Keys with no
+  /// Windows equivalent are never swallowed.
+  ///
+  /// Mouse buttons are not handled this way on purpose: letting a button-up
+  /// through would end a drag that is on its way to the remote machine with a
+  /// drop on this Mac's screen edge.
+  static func deliversKey(crossing: Bool, releaseOfHeldKey: Bool, isMapped: Bool) -> Bool {
+    !crossing || releaseOfHeldKey || !isMapped
+  }
+
   /// Called from the C callback for every captured keyboard event.
   ///
   /// Extracts keycode, up/down state, and modifier flags from the CGEvent,
   /// converts to MWB ``KeyboardData`` via ``KeyCodeMapper``, and forwards
-  /// to `onKeyboardEvent`. Returns nil (suppress) when `crossingActive` is true.
-  fileprivate func handleKeyboardEvent(_ event: CGEvent, type: CGEventType) -> Unmanaged<CGEvent>? {
+  /// to `onKeyboardEvent`. Returns nil (suppress) when `crossingActive` is
+  /// true — except for the release of a key whose press was delivered to
+  /// this Mac (see ``locallyDownKeys``).
+  func handleKeyboardEvent(_ event: CGEvent, type: CGEventType) -> Unmanaged<CGEvent>? {
     let macKeycode = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
+    let isRelease = Self.isRelease(event: event, type: type, keycode: macKeycode)
+
+    // Only physical events get here — the tap's own injections are diverted
+    // before — so this is the one reliable view of the Mac's keyboard.
+    if type == .flagsChanged, Self.modifierSides[macKeycode] != nil {
+      if isRelease {
+        physicallyDownModifiers.remove(macKeycode)
+      } else {
+        physicallyDownModifiers.insert(macKeycode)
+      }
+    }
 
     let profile: KeyboardLayoutProfile = CachedSettings.abnt2Keyboard ? .abnt2 : .us
-    guard let vkCode = KeyCodeMapper.macOSToVK(macOSKeycode: macKeycode, profile: profile) else {
+    let vkCode = KeyCodeMapper.macOSToVK(macOSKeycode: macKeycode, profile: profile)
+
+    let releaseOfHeldKey = isRelease && locallyDownKeys.contains(macKeycode)
+    let passesThrough = Self.deliversKey(
+      crossing: crossingActive, releaseOfHeldKey: releaseOfHeldKey, isMapped: vkCode != nil)
+    if passesThrough {
+      if isRelease {
+        locallyDownKeys.remove(macKeycode)
+      } else {
+        locallyDownKeys.insert(macKeycode)
+      }
+    }
+
+    guard let vkCode else {
       // Unmapped key; pass through without forwarding.
       return Unmanaged.passUnretained(event)
     }
@@ -465,22 +539,9 @@ final class InputCapture {
       flags |= LLKHFFlag.extended.rawValue
     }
 
-    // Determine key up/down state.
-    switch type {
-    case .keyUp:
+    // Key state: LLKHF_UP for releases, 0 for presses.
+    if isRelease {
       flags |= LLKHFFlag.up.rawValue
-    case .keyDown:
-      // Already key down; up flag stays 0.
-      break
-    case .flagsChanged:
-      // Modifier change: use the key state to determine up/down.
-      // CGEventGetIntegerValueField(.keyboardEventKeycode) gives the modifier keycode.
-      // For flagsChanged, we check the current modifier state to determine direction.
-      if isModifierReleased(event: event, keycode: macKeycode) {
-        flags |= LLKHFFlag.up.rawValue
-      }
-    default:
-      break
     }
 
     let keyboardData = KeyboardData(vkCode: vkCode, flags: flags)
@@ -490,8 +551,42 @@ final class InputCapture {
     lastInputTimestamp = Date()
 
     // Suppress the event when crossing is active.
-    if crossingActive {
+    if !passesThrough {
       return nil
+    }
+    return Unmanaged.passUnretained(event)
+  }
+
+  /// Whether a captured event is the release of its key. For modifier keys,
+  /// which arrive as `flagsChanged`, see ``isModifierRelease(keycode:rawFlags:)``.
+  private static func isRelease(event: CGEvent, type: CGEventType, keycode: UInt16) -> Bool {
+    switch type {
+    case .keyUp:
+      return true
+    case .flagsChanged:
+      return isModifierRelease(keycode: keycode, rawFlags: event.flags.rawValue)
+    default:
+      return false
+    }
+  }
+
+  // MARK: - Own injected events
+
+  /// Handles an event injected by our own ``InputInjection``: always passed
+  /// through, never forwarded as input and never suppressed.
+  ///
+  /// Only the cursor position is passed on. The ``EdgeDetector`` needs it to
+  /// notice the remote-controlled cursor leaving this machine, the same way a
+  /// controlled Windows machine checks its own edge in Receiver.cs
+  /// (`MoveToMyNeighbourIfNeeded`).
+  fileprivate func handleOwnInjectedEvent(_ event: CGEvent) -> Unmanaged<CGEvent>? {
+    switch event.type {
+    case .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
+      let location = event.location
+      let (vx, vy) = mapScreenToVirtual(location)
+      onMousePosition?(vx, vy, location)
+    default:
+      break
     }
     return Unmanaged.passUnretained(event)
   }
@@ -514,27 +609,61 @@ final class InputCapture {
     Self.rightModifierKeycodes.contains(macKeycode)
   }
 
-  /// Determines whether a modifier key was released in a flagsChanged event.
+  /// For each modifier keycode: the flag bit that marks this very key as down
+  /// (`mine`), the bits of both sides of the modifier (`both`) and the flag
+  /// the two sides share (`any`).
   ///
-  /// Checks the modifier flags bitmask: if the corresponding modifier bit
-  /// is NOT set, the key was released.
-  private func isModifierReleased(event: CGEvent, keycode: UInt16) -> Bool {
-    let flags = event.flags
-    switch keycode {
-    case 0x38, 0x3C:  // Left Shift, Right Shift
-      return !flags.contains(.maskShift)
-    case 0x3B, 0x3E:  // Left Control, Right Control
-      return !flags.contains(.maskControl)
-    case 0x3A, 0x3D:  // Left Option, Right Option
-      return !flags.contains(.maskAlternate)
-    case 0x37, 0x36:  // Left Command, Right Command
-      return !flags.contains(.maskCommand)
-    case 0x39:  // Caps Lock
-      // Caps Lock toggles; treat as key down (press) for simplicity.
+  /// The first two are the device-dependent bits of NXEventFlags (Events.h:
+  /// NX_DEVICE*KEYMASK) that a physical `flagsChanged` carries; the shared flag
+  /// is the CGEventFlags value other apps' posted events may be limited to.
+  private static let modifierSides: [UInt16: (mine: UInt64, both: UInt64, any: UInt64)] = [
+    0x38: (0x0002, 0x0002 | 0x0004, CGEventFlags.maskShift.rawValue),  // Left Shift
+    0x3C: (0x0004, 0x0002 | 0x0004, CGEventFlags.maskShift.rawValue),  // Right Shift
+    0x3B: (0x0001, 0x0001 | 0x2000, CGEventFlags.maskControl.rawValue),  // Left Control
+    0x3E: (0x2000, 0x0001 | 0x2000, CGEventFlags.maskControl.rawValue),  // Right Control
+    0x3A: (0x0020, 0x0020 | 0x0040, CGEventFlags.maskAlternate.rawValue),  // Left Option
+    0x3D: (0x0040, 0x0020 | 0x0040, CGEventFlags.maskAlternate.rawValue),  // Right Option
+    0x37: (0x0008, 0x0008 | 0x0010, CGEventFlags.maskCommand.rawValue),  // Left Command
+    0x36: (0x0010, 0x0008 | 0x0010, CGEventFlags.maskCommand.rawValue),  // Right Command
+  ]
+
+  /// Whether `rawFlags` (the raw value of `CGEventSource.flagsState`) has the
+  /// per-key bit of `keycode` set, i.e. this very modifier key is down.
+  ///
+  /// `CGEventSource.keyState` cannot answer that: asked about Left Shift it
+  /// reports Right Shift as well (measured on macOS 26), and taking that for
+  /// a stuck left Shift releases the Shift the user is holding.
+  static func hasModifier(_ keycode: UInt16, in rawFlags: UInt64) -> Bool {
+    guard let side = modifierSides[keycode] else { return false }
+    return rawFlags & side.mine != 0
+  }
+
+  /// Whether a `flagsChanged` event for `keycode` is the release of that
+  /// modifier key.
+  ///
+  /// The shared flag alone cannot tell: releasing Left Shift while Right
+  /// Shift stays down leaves it set, which would report a second press —
+  /// on the remote, a Shift that never gets released. A physical event carries
+  /// a bit per key instead, and that is what decides; a posted event without
+  /// those bits falls back to the shared flag.
+  static func isModifierRelease(keycode: UInt16, rawFlags: UInt64) -> Bool {
+    guard let side = modifierSides[keycode] else {
+      // Caps Lock only toggles and Fn has no flag of its own; neither is
+      // tracked, so neither of their events counts as a release.
       return false
-    default:
-      // Non-modifier key in flagsChanged; treat as key down.
-      return false
+    }
+    if rawFlags & side.both != 0 {
+      return rawFlags & side.mine == 0
+    }
+    return rawFlags & side.any == 0
+  }
+
+  /// Called right after the tap was re-enabled: events that passed while it
+  /// was disabled were not tracked, so every modifier down right now counts as
+  /// pressed here and will get its release through.
+  fileprivate func noteTapReenabled() {
+    for keycode in Self.modifierSides.keys where CGEventSource.keyState(.hidSystemState, key: keycode) {
+      locallyDownKeys.insert(keycode)
     }
   }
 }
@@ -569,11 +698,22 @@ private func eventTapCallback(
         CGEvent.tapEnable(tap: tap, enable: true)
       }
     }
+    inputCaptureBridge?.noteTapReenabled()
     return Unmanaged.passUnretained(event)
   }
 
   guard let capture = inputCaptureBridge else {
     return Unmanaged.passUnretained(event)
+  }
+
+  // Events injected by our own InputInjection (remote input). They pass
+  // through this tap because both live at the HID level, but they are not
+  // local input: forwarding them would echo remote keystrokes back to the
+  // remote machine, and suppressing them would drop key-ups, leaving keys
+  // stuck down. PowerToys filters its own injected input the same way
+  // (InputHook.RealData).
+  if InputInjection.isOwnInjectedEvent(event) {
+    return capture.handleOwnInjectedEvent(event)
   }
 
   // Route to the appropriate handler based on event type.

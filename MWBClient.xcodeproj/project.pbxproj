@@ -64,7 +64,6 @@
 		CC2CC9FB9EE4D62DB15AF5BC /* EdgeDetector.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2B6D67D28EBEA0FA49E5298B /* EdgeDetector.swift */; };
 		E12A08B0CE7DE8092399D6AD /* SettingsWindow.swift in Sources */ = {isa = PBXBuildFile; fileRef = B0B03D6DF490960A2425D804 /* SettingsWindow.swift */; };
 		E190565929C3000D11ED887F /* ConnectionStateTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2B622ECD0A5D76C6DD2FDBC9 /* ConnectionStateTests.swift */; };
-		E4E507E7E53045BF25725CBD /* key.bin in Resources */ = {isa = PBXBuildFile; fileRef = B58B798501345A1CAF214312 /* key.bin */; };
 		ED5184B91FB5474CEE1652F5 /* generate_fixtures.sh in Resources */ = {isa = PBXBuildFile; fileRef = A3CF15F6F4BF38FE160BAE62 /* generate_fixtures.sh */; };
 		F1E03F704170F4EF03677607 /* ResumeOnce.swift in Sources */ = {isa = PBXBuildFile; fileRef = E46CD9FF1712D138D025FB2C /* ResumeOnce.swift */; };
 		FBA6854DA76B9C6D974561F2 /* MWBPacketTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 491B710D380573EF0C358439 /* MWBPacketTests.swift */; };
@@ -132,7 +131,6 @@
 		B09568AF0CC3622C18EA8D74 /* MWBClient.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = MWBClient.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		B0B03D6DF490960A2425D804 /* SettingsWindow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsWindow.swift; sourceTree = "<group>"; };
 		B30AAC773F12E24AB0F72A82 /* TrayMenu.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TrayMenu.swift; sourceTree = "<group>"; };
-		B58B798501345A1CAF214312 /* key.bin */ = {isa = PBXFileReference; lastKnownFileType = archive.macbinary; path = key.bin; sourceTree = "<group>"; };
 		BDD724BDBFCCDEB3A54D1B66 /* MWBPacket.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MWBPacket.swift; sourceTree = "<group>"; };
 		C2F38E9FDB3A364CEC11978A /* NetworkManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NetworkManager.swift; sourceTree = "<group>"; };
 		C58B88196F8629339DCDEF11 /* CoordinateMappingTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CoordinateMappingTests.swift; sourceTree = "<group>"; };
@@ -242,7 +240,6 @@
 			children = (
 				A3CF15F6F4BF38FE160BAE62 /* generate_fixtures.sh */,
 				C5AACCF218BC814F6EAE9777 /* handshake.bin */,
-				B58B798501345A1CAF214312 /* key.bin */,
 				0B590DE1D1DA01D6B2357AE4 /* magic.bin */,
 				42AEE9538485AC16F64BFCE6 /* ProtocolExtractor.cs */,
 				4BFCFBA88F96723652ED7FC3 /* ProtocolExtractor.csproj */,
@@ -469,7 +466,6 @@
 				97D6854FF5FF9739321AF909 /* ProtocolExtractor.csproj in Resources */,
 				ED5184B91FB5474CEE1652F5 /* generate_fixtures.sh in Resources */,
 				2CDE907CDF391E21A7C958D0 /* handshake.bin in Resources */,
-				E4E507E7E53045BF25725CBD /* key.bin in Resources */,
 				85502B994702741E12E09F07 /* magic.bin in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -613,7 +609,7 @@
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				INFOPLIST_FILE = MWBClient/App/Info.plist;
 				MACOSX_DEPLOYMENT_TARGET = 14.0;
-				MARKETING_VERSION = b1.1.1;
+				MARKETING_VERSION = b1.1.2;
 				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
 				MTL_FAST_MATH = YES;
 				ONLY_ACTIVE_ARCH = YES;
@@ -747,7 +743,7 @@
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				INFOPLIST_FILE = MWBClient/App/Info.plist;
 				MACOSX_DEPLOYMENT_TARGET = 14.0;
-				MARKETING_VERSION = b1.1.1;
+				MARKETING_VERSION = b1.1.2;
 				MTL_ENABLE_DEBUG_INFO = NO;
 				MTL_FAST_MATH = YES;
 				PRODUCT_BUNDLE_IDENTIFIER = com.mwb.client;

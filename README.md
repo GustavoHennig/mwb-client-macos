@@ -16,8 +16,8 @@ Contributions and bug reports are welcome. If you run into issues, please [open 
 
 ## Features
 
-- **Encrypted communication** — AES-256-CBC encryption on all packets with PBKDF2 key derivation (100,000 iterations, per-connection random salt/IV; requires PowerToys v0.101 or newer)
-- **Full MWB protocol handshake** — 10-round challenge/response with noise exchange and identity verification
+- **Encrypted communication** — AES-256-GCM authenticated stream with per-connection keys from PBKDF2-HMAC-SHA512 (100,000 iterations; requires PowerToys v0.103 or newer on both computers)
+- **Full MWB protocol handshake** — `MWB\x01` stream hello, key confirmation and machine identification
 - **Bi-directional input sharing** — Share your mouse and keyboard in both directions between macOS and Windows
 - **Edge crossing** — Move your cursor off the edge of one screen and it appears on the other, with configurable screen position and debounce
 - **Clipboard synchronization** — Sync text and images across machines via a dedicated encrypted TCP channel
@@ -37,7 +37,7 @@ MWBClient/
 ├── Input/                  # Event capture, injection, edge detection, key mapping
 ├── Clipboard/              # Clipboard sync with compression
 ├── Protocol/               # MWB packet format, constants, handshake
-├── Crypto/                 # AES-256-CBC encryption
+├── Crypto/                 # Authenticated stream (AES-256-GCM), key derivation, magic number
 ├── Persistence/            # UserDefaults-backed settings
 ├── UI/                     # Tray menu and settings window (5 pages)
 ├── Utils/                  # Logger, screen info, helpers

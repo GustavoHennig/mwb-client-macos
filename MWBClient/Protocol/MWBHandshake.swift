@@ -1,21 +1,19 @@
 import Foundation
 import os.log
 
-enum HandshakeState: Equatable {
-    case idle
-    case exchangingNoise
-    case receivingChallenge
-    case sendingAcknowledge
-    case sendingIdentity
-    case completed
-    case failed(String)
-}
+/// Identification exchange that follows stream authentication, PowerToys
+/// `SocketStuff.OpenMessageConnection`: right after `AuthenticatedStream.Open`
+/// both sides send one `Handshake` frame naming themselves, and each accepts
+/// the peer only if the frame it gets is a valid identification. There is no
+/// challenge/response round anymore (PR #52944): possession of the pairing key
+/// was already proven by the record layer.
+enum HandshakeHandler {
 
-struct HandshakeHandler {
-    private(set) var state: HandshakeState = .idle
-    private(set) var receivedChallengeCount = 0
-    private(set) var sentAckCount = 0
-    private(set) var adoptedMachineID: MachineID = .none
+    /// Who the peer said it is.
+    struct PeerIdentity: Equatable {
+        let machineID: MachineID
+        let machineName: String
+    }
 
     /// Encodes a machine name to 32 bytes using ASCII-compatible encoding,
     /// matching Windows `ASCIIEncoding.ASCII.GetBytes()` behavior.
@@ -33,71 +31,38 @@ struct HandshakeHandler {
         return bytes
     }
 
-    mutating func start() {
-        state = .exchangingNoise
-        receivedChallengeCount = 0
-        sentAckCount = 0
-    }
+    /// The frame identifying this machine:
+    /// `new DATA { Type = PackageType.Handshake, Src = localId, MachineName = localName }`.
+    /// Everything but the type, the source ID and the name is zero.
+    static func makeHelloPacket(machineName: String, machineID: MachineID) -> MWBPacket {
+        var packet = MWBPacket()
+        packet.type = PackageType.handshake.rawValue
+        packet.src = machineID
+        packet.machineName = machineName
 
-    mutating func receiveChallenge(_ packet: MWBPacket, localMachineName: String, localMachineID: MachineID) -> MWBPacket? {
-        switch state {
-        case .exchangingNoise, .receivingChallenge, .sendingIdentity, .completed:
-            break
-        default:
-            state = .failed("unexpected challenge in state \(state)")
-            return nil
+        if CachedSettings.debugLogging {
+            mwbDebug(MWBLog.network, "Handshake hello: name=\"\(machineName)\" id=\(machineID)")
         }
-
-        state = .receivingChallenge
-        receivedChallengeCount += 1
-
-        var ack = MWBPacket()
-        ack.type = PackageType.handshakeAck.rawValue
-        ack.id = packet.id
-        ack.src = localMachineID
-        ack.des = packet.src // Respond back to the server's ID
-
-        // Flip Machine1-4 fields (first 16 bytes of data, four UInt32s at offsets 0, 4, 8, 12)
-        let challengeData = packet.data
-        var responseData = Data(count: MWBConstants.dataFieldSize)
-
-        for fieldOffset in [0, 4, 8, 12] {
-            let value = challengeData.withUnsafeBytes {
-                $0.loadUnaligned(fromByteOffset: fieldOffset, as: UInt32.self).littleEndian
-            }
-            let flipped = ~value
-            responseData.withUnsafeMutableBytes {
-                $0.storeBytes(of: flipped.littleEndian, toByteOffset: fieldOffset, as: UInt32.self)
-            }
-        }
-
-        // Copy machine name into data bytes 16-47 (ASCII-encoded, space-padded to 32 bytes)
-        let nameData = Self.encodeMachineName(localMachineName)
-        responseData.replaceSubrange(16..<48, with: nameData)
-
-        ack.data = responseData
-
-        sentAckCount += 1
-        return ack
+        return packet
     }
 
-    mutating func completeIfReady() -> Bool {
-        guard receivedChallengeCount >= MWBConstants.handshakeIterationCount else { return false }
-        state = .sendingIdentity
-        return true
+    /// Checks the peer's frame the way `OpenMessageConnection` does: a
+    /// `Handshake` package, a source that is neither `ID.NONE` nor `ID.ALL` and
+    /// a machine name. Nil means the peer "did not provide a valid machine
+    /// identification". (`readMessageFrame` already rejected a truncated frame.)
+    static func identifyPeer(in packet: MWBPacket) -> PeerIdentity? {
+        guard packet.packageType == .handshake,
+              packet.src != .none, packet.src != .all
+        else { return nil }
+
+        let name = packet.machineName
+        guard !name.trimmingCharacters(in: .whitespaces).isEmpty else { return nil }
+        return PeerIdentity(machineID: packet.src, machineName: name)
     }
 
-    mutating func completeIdentity() {
-        state = .completed
-    }
-
-    mutating func reset() {
-        state = .idle
-        receivedChallengeCount = 0
-        sentAckCount = 0
-        adoptedMachineID = .none
-    }
-
+    /// The identity payload both heartbeat types carry (PowerToys
+    /// `Common.SendHeartBeat` → `SendPackage(ID.ALL, PackageType.Heartbeat)`):
+    /// the machine name, and the screen dimensions in `Machine1`.
     static func makeIdentityPacket(
         machineName: String,
         screenWidth: UInt16,

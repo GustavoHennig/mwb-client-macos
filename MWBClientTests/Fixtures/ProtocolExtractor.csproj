@@ -1,8 +1,18 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>Exe</OutputType>
-    <TargetFramework>net10.0</TargetFramework>
+    <!-- The reference source uses Rfc2898DeriveBytes.Pbkdf2 overloads added in .NET 11. -->
+    <TargetFramework>net11.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
+    <!-- AesGcm(key, tagSizeInBytes) is what the reference calls. -->
+    <NoWarn>$(NoWarn);SYSLIB0053</NoWarn>
   </PropertyGroup>
+  <ItemGroup>
+    <!--
+      The reference implementation, unmodified. Missing? See AGENTS.md:
+      shallow clone https://github.com/microsoft/PowerToys.git into reference/PowerToys
+    -->
+    <Compile Include="../../reference/PowerToys/src/modules/MouseWithoutBorders/App/Core/AuthenticatedStream.cs" Link="Reference\AuthenticatedStream.cs" />
+  </ItemGroup>
 </Project>

@@ -600,6 +600,8 @@ final class AppCoordinator {
             return "Connection timed out. Check your network connection and that the Windows machine is reachable."
         case .handshakeFailed:
             return "Handshake failed. Verify that the security key matches on both machines."
+        case .protocolMismatch:
+            return "The remote machine runs a different PowerToys version. Mouse Without Borders changed its protocol in PowerToys 0.103: update both computers to the same version."
         case .hostUnreachable:
             return "Host unreachable. Check that the IP address is correct and the Windows machine is on the same network."
         case .cancelled:

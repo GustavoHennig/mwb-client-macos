@@ -1,49 +1,52 @@
+import Foundation
 import XCTest
 @testable import MWBClient
 
 final class MWBCryptoTests: XCTestCase {
-    func testPBKDF2WithSaltMatchesReference() {
-        // Mirrors C# Rfc2898DeriveBytes.Pbkdf2(MyKey, salt, 100000, SHA512, 32).
-        // Reference: python hashlib.pbkdf2_hmac("sha512", b"opencode123!", bytes(range(16)), 100000, 32)
-        let salt = [UInt8](0..<16)
-        let key = MWBCrypto.deriveKey(securityKey: "opencode123!", salt: salt)
-        let expected = "33892b786358734102461bb5420e595fba6e3c099fcee2c41ae89d7c6b9bb61a"
-        XCTAssertEqual(key.map { String(format: "%02x", $0) }.joined(), expected)
-    }
-
-    func testEncryptEmitsHeaderOnceAndRoundTrips() {
-        let tx = MWBCrypto(securityKey: "MwbEncryptionTestKey1234")
-        let rx = MWBCrypto(securityKey: "MwbEncryptionTestKey1234")
-        let plain = Data((0..<48).map { UInt8($0 + 1) })
-
-        let wire = tx.encrypt(plain)
-        XCTAssertEqual(wire.count, MWBConstants.streamHeaderLength + plain.count)
-        rx.startDecryptStream(header: wire.prefix(MWBConstants.streamHeaderLength))
-        XCTAssertEqual(rx.decrypt(wire.dropFirst(MWBConstants.streamHeaderLength)), plain)
-
-        // Subsequent writes carry no header and continue the CBC chain.
-        let wire2 = tx.encrypt(plain)
-        XCTAssertEqual(wire2.count, plain.count)
-        XCTAssertEqual(rx.decrypt(wire2), plain)
-    }
-
-    func testEachStreamUsesFreshSaltAndIV() {
-        let a = MWBCrypto(securityKey: "MwbEncryptionTestKey1234").encrypt(Data(count: 16))
-        let b = MWBCrypto(securityKey: "MwbEncryptionTestKey1234").encrypt(Data(count: 16))
-        XCTAssertNotEqual(a.prefix(32), b.prefix(32))
-    }
 
     func testMagicHashMatchesGoldenFile() throws {
-        // Xcode (xcodegen) bundles fixtures in the test bundle; SPM puts them in Bundle.module.
-        #if SWIFT_PACKAGE
-        let url = Bundle.module.url(forResource: "magic", withExtension: "bin")!
-        #else
-        let url = Bundle(for: type(of: self)).url(forResource: "magic", withExtension: "bin")!
-        #endif
-        let expectedData = try Data(contentsOf: url)
+        let expectedData = try Fixture.data("magic", "bin")
         let expectedMagic = expectedData.withUnsafeBytes { $0.load(as: UInt32.self) }
 
-        let crypto = MWBCrypto(securityKey: "opencode123!")
-        XCTAssertEqual(crypto.get24BitHash(), expectedMagic, "Magic Hash must match C# 50k SHA512 iterations exactly.")
+        XCTAssertEqual(
+            MWBCrypto.magicNumber(for: "opencode123!"), expectedMagic,
+            "Magic Hash must match C# 50k SHA512 iterations exactly.")
+    }
+
+    func testMagicHashFollowsTheReferenceForKeysWithNonASCIICharacters() {
+        // Encryption.Get24BitHash fills its 32-byte buffer with `(byte)st[i]`: the low
+        // byte of each of the first 32 UTF-16 code units. Python reproduces both values
+        // (sha512 over those low bytes, 50,000 rounds).
+        XCTAssertEqual(MWBCrypto.magicNumber(for: "短鍵"), 0x7621_0CAA)
+        XCTAssertEqual(MWBCrypto.magicNumber(for: "Chave-Com-Acentuação-éxemplo1"), 0x4E99_9075)
+    }
+
+    func testEmptyKeyHasNoMagicNumber() {
+        // if (string.IsNullOrEmpty(st)) return 0;
+        XCTAssertEqual(MWBCrypto.magicNumber(for: ""), 0)
+    }
+
+    func testOnlyTheFirst32CodeUnitsOfAKeyAreHashed() {
+        let prefix = "opencode123!" + String(repeating: "x", count: 20) // exactly 32 code units
+        XCTAssertEqual(MWBCrypto.magicNumber(for: prefix + "TRAILING"), MWBCrypto.magicNumber(for: prefix))
+        XCTAssertNotEqual(MWBCrypto.magicNumber(for: prefix), MWBCrypto.magicNumber(for: "opencode123!"), "What fills the 32 bytes is hashed too")
+    }
+
+    /// The ordered pair of hellos is the salt: reversing it gives other keys,
+    /// and the two directions never share one.
+    func testSessionKeysDependOnBothHellosInOrder() {
+        let clientHello = MWBAuthenticatedStream.makeHello(role: .client, channel: .message, challenge: Data((0..<32).map { UInt8($0) }))
+        let serverHello = MWBAuthenticatedStream.makeHello(role: .server, channel: .message, challenge: Data((0x20..<0x40).map { UInt8($0) }))
+        func keys(_ transcript: Data) -> (clientToServer: Data, serverToClient: Data) {
+            let pair = MWBCrypto.deriveSessionKeys(pairingKey: "SYNTHETIC-STREAM-TEST", transcript: transcript)
+            return (pair.clientToServer.withUnsafeBytes { Data($0) }, pair.serverToClient.withUnsafeBytes { Data($0) })
+        }
+
+        let (clientToServer, serverToClient) = keys(clientHello + serverHello)
+
+        XCTAssertNotEqual(clientToServer, serverToClient, "One key per direction")
+        XCTAssertEqual(keys(clientHello + serverHello).clientToServer, clientToServer, "Derivation is deterministic")
+        XCTAssertNotEqual(keys(serverHello + clientHello).clientToServer, clientToServer, "The transcript is ordered: client hello first")
+        XCTAssertNotEqual(keys(serverHello + clientHello).serverToClient, serverToClient)
     }
 }

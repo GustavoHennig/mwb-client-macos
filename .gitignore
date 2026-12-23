@@ -2,6 +2,9 @@ docs/*
 !docs/protocol/
 # Reference implementations (not part of the project)
 reference/
+# .NET build output of MWBClientTests/Fixtures/generate_fixtures.sh
+MWBClientTests/Fixtures/bin/
+MWBClientTests/Fixtures/obj/
 
 # Local crypto test
 crypto-test/
